@@ -90,6 +90,22 @@
   .badge.open { background: rgba(123,196,127,.14); color: var(--ok); border: 1px solid rgba(123,196,127,.5); }
   .badge.lock { background: rgba(154,143,120,.12); color: var(--off); border: 1px solid rgba(154,143,120,.45); }
 
+  /* ---------- my miners dashboard ---------- */
+  .dash-title { font-family: var(--font-pixel); font-size: 13px; font-weight: 400; letter-spacing: 1px; line-height: 1.8; text-shadow: 2px 2px 0 rgba(0,0,0,.4); }
+  .dash-title .accent { color: var(--gold); }
+  .miner-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
+  .miner-card { background: var(--card2); border: 1px solid var(--line-soft); border-radius: 4px; padding: 16px 18px; }
+  .miner-card.alert { border: 2px solid var(--amber); background: #2b2110; }
+  .miner-head { font-family: var(--font-pixel); font-size: 12px; font-weight: 400; letter-spacing: .5px; line-height: 1.7; text-shadow: 2px 2px 0 rgba(0,0,0,.4); margin-bottom: 8px; }
+  .miner-head .tid { color: var(--gold); }
+  .miner-card .kv { font-size: 14px; padding: 5px 0; }
+  .miner-pend { font-size: 19px; color: var(--gold); font-family: monospace; }
+  .miner-status { font-size: 13.5px; font-weight: 700; margin-top: 10px; }
+  .miner-status.ok { color: var(--ok); }
+  .miner-status.warn { color: #ffd97a; }
+  .miner-status.full { color: #ff9d5c; }
+  button.small { font-size: 10px; padding: 9px 13px; }
+
   /* ---------- feed ---------- */
   table.feed { width: 100%; border-collapse: collapse; font-size: 14px; }
   table.feed th, table.feed td { padding: 8px 6px; border-bottom: 1px dashed var(--line-soft); text-align: left; }
@@ -102,6 +118,7 @@
     .wrap { padding: 14px 10px 52px; }
     section { padding: 20px 16px; }
     .tier-grid { grid-template-columns: 1fr; }
+    .miner-grid { grid-template-columns: 1fr; }
     .hero-body { padding: 18px 16px; } .hero-strip { height: 40px; }
     .brandbar .btag { display: none; }
     button.big { width: 100%; }
@@ -168,6 +185,16 @@
         <button id="mintFreeBtn" class="ghost">领取免费矿机 Claim Free Miner</button>
       </div>
       <p class="muted" style="font-size:13px; margin-top:8px;">领取免费矿机要求本地址持有 <b>Agent ID</b>（一钱包一台，灵魂绑定不可转让）。Claiming the free miner requires this address to hold an Agent ID. One per wallet, soulbound.</p>
+      <div style="margin-top:22px;">
+        <div class="dash-title">🗂️ 矿机明细 · <span class="accent">Miner Details</span></div>
+        <div class="row" style="margin-top:12px;">
+          <button id="claimAllBtn" class="ghost" style="display:none;">💎 领取全部 Claim All</button>
+          <button id="notifyBtn" class="ghost">🔔 开启领取提醒 Enable Claim Reminders</button>
+        </div>
+        <p class="muted" style="font-size:13px; margin-top:8px;">提醒只在本页面打开期间有效：某台矿机存量达到 90% 时，本页会改标题提示，并在你授权后弹出浏览器通知；关掉页面就不会再提醒。Reminders work only while this page is open.</p>
+        <p class="muted" style="font-size:13px;">领取是账户级操作：点任意一台矿机的「领取」、上方「领取脉晶」或「领取全部」，都会用一笔钱包交易一次性结算你名下所有矿机。Claim is account-wide: any claim button settles ALL your miners in a single wallet transaction.</p>
+        <div id="minerCards" class="miner-grid" style="margin-top:12px;"></div>
+      </div>
     </div>
     <div class="msg" id="mineMsg"></div>
   </section>
@@ -300,7 +327,9 @@ const SEL = {
   pendingOf: "0xf44136a1", veinBalanceOf: "0xece3af7f", minerOf: "0xbe84f570",
   rateOf: "0xcbf09802", streakOf: "0x4fc1854a", totalMiners: "0x764fe7d1",
   totalClaimed: "0xd54ad2a1", paidEnabled: "0x3c20ce7a", rewardsEnabled: "0x1dafe16b",
-  balanceOf: "0x70a08231"
+  balanceOf: "0x70a08231",
+  ownerOf: "0x6352211e", tokenTier: "0x649e705f", tokenLastSettled: "0xc104818d",
+  bonusPctOf: "0xf31ca05a"
 };
 const CLAIM_TOPIC = "0x34fcbac0073d7c3d388e51312faf357774904998eeb8fca628b9e6f65ee1cbf7";
 const deployed = !CONTRACT_ADDRESS.includes("__");
@@ -425,6 +454,9 @@ async function loadMine() {
     tickTimer = setInterval(renderPending, 1000);
     document.getElementById('mintFreeBtn').disabled = hasTiers && mw[0] > 0n;
     document.getElementById('claimBtn').disabled = false;
+    loadMinerCards();
+    if (watchTimer) clearInterval(watchTimer);
+    watchTimer = setInterval(loadMine, 30000); // live watch: re-read chain state every 30s while connected
   } catch (e) { console.error(e); }
 }
 function renderPending() {
@@ -432,7 +464,178 @@ function renderPending() {
   const elapsedSec = BigInt(Math.floor((Date.now() - pendingAt) / 1000));
   const est = pendingBase + (ratePerDay * elapsedSec) / 86400n;
   document.getElementById('mPending').textContent = fmtVein(est, 4) + ' VEIN';
+  tickMiners();
 }
+
+// ---------- miner dashboard: per-miner cards, live watch, claim reminders ----------
+// Contract facts (DragonVein.sol, verified against the deployed ABI):
+//  - claim() is ACCOUNT-WIDE: one wallet tx settles EVERY miner the wallet owns.
+//    There is no per-miner claim function, so per-card Claim buttons and the
+//    Claim All button all send the same single claim() transaction.
+//  - There is no tokensOfOwner getter; token ids are sequential 1..totalMiners()
+//    with no burn, so ownership is enumerated via ownerOf() reads.
+//  - Per-miner pending is computed client-side with the contract's exact formula
+//    (_tokenPending): min(tierRate * elapsed * (100 + bonusPct) / (86400 * 100), tierCap),
+//    using the public tokenTier / tokenLastSettled getters and bonusPctOf(wallet).
+//  - Streak is wallet-level on-chain (streakOf), so every card shows the wallet streak.
+const TIER_RATE = [10n, 30n, 100n];   // VEIN per day (whole units, scaled by E18 in math)
+const TIER_CAP = [20n, 90n, 300n];    // VEIN storage cap (whole units)
+const TIER_ZH = ['勘探者', '核心矿机', '专业矿机'];
+const TIER_EN = ['Prospector', 'Core', 'Pro'];
+let minerState = [];                  // [{ id, tier, lastSettled }] lastSettled = unix seconds (BigInt)
+let bonusPct = 0n;                    // wallet streak bonus % (bonusPctOf)
+let watchTimer = null;                // 30s chain re-read while the page is open
+const notified = {};                  // tokenId -> true after a >=90% notification fired; re-arms below 90%
+const BASE_TITLE = document.title;
+
+function encUint(n) { return BigInt(n).toString(16).padStart(64, '0'); }
+
+function tokenPendingNow(m, nowSec) {
+  const rate = TIER_RATE[m.tier] * E18, cap = TIER_CAP[m.tier] * E18;
+  let elapsed = nowSec - m.lastSettled; if (elapsed < 0n) elapsed = 0n;
+  const accrued = (rate * elapsed * (100n + bonusPct)) / (86400n * 100n);
+  return accrued > cap ? cap : accrued;
+}
+
+async function loadMinerCards() {
+  if (!account || !deployed) return;
+  const box = document.getElementById('minerCards');
+  try {
+    const enc = encAddr(account);
+    const [nftCount, bonus] = await Promise.all([
+      callUint(CONTRACT_ADDRESS, SEL.balanceOf + enc),
+      callUint(CONTRACT_ADDRESS, SEL.bonusPctOf + enc).catch(() => 0n)
+    ]);
+    bonusPct = bonus;
+    if (nftCount === 0n) {
+      minerState = [];
+      box.innerHTML = '<p class="muted" style="font-size:14px;">你还没有矿机 — 用上方「领取免费矿机」领一台勘探者（需持有 Agent ID），它就会出现在这里。No miners yet — claim the free Prospector above and it will show up here.</p>';
+      updateClaimAll(0);
+      updateTitleAlert(false);
+      return;
+    }
+    // Enumerate this wallet's token ids via ownerOf() over the sequential id range.
+    const total = Number(await callUint(CONTRACT_ADDRESS, SEL.totalMiners));
+    const mine = [];
+    const BATCH = 24;
+    for (let s = 1; s <= total && mine.length < Number(nftCount); s += BATCH) {
+      const ids = [];
+      for (let i = s; i < Math.min(s + BATCH, total + 1); i++) ids.push(i);
+      const owners = await Promise.all(ids.map(id => callRaw(CONTRACT_ADDRESS, SEL.ownerOf + encUint(id)).catch(() => '')));
+      ids.forEach((id, k) => {
+        if (owners[k] && owners[k].slice(-40).toLowerCase() === account.slice(2).toLowerCase()) mine.push(id);
+      });
+    }
+    minerState = await Promise.all(mine.map(async (id) => {
+      const [tierRaw, settledRaw] = await Promise.all([
+        callRaw(CONTRACT_ADDRESS, SEL.tokenTier + encUint(id)).catch(() => '0x'),
+        callRaw(CONTRACT_ADDRESS, SEL.tokenLastSettled + encUint(id)).catch(() => '0x')
+      ]);
+      const tw = words(tierRaw), sw = words(settledRaw);
+      return { id, tier: tw.length ? Number(tw[0]) : 0, lastSettled: sw.length ? sw[0] : 0n };
+    }));
+    renderMinerCards();
+    tickMiners();
+  } catch (e) { console.error(e); }
+}
+
+function renderMinerCards() {
+  const box = document.getElementById('minerCards');
+  const streakTxt = document.getElementById('mStreak').textContent;
+  box.innerHTML = minerState.map(m => {
+    const effRate = (TIER_RATE[m.tier] * E18 * (100n + bonusPct)) / 100n;
+    const settled = m.lastSettled > 0n ? new Date(Number(m.lastSettled) * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
+    return '<div class="miner-card" id="mc-' + m.id + '">' +
+      '<div class="miner-head"><span class="tid">#' + m.id + '</span> · ' + TIER_ZH[m.tier] + ' ' + TIER_EN[m.tier] + '</div>' +
+      '<div class="kv"><span>当前可领取 Pending</span><span class="miner-pend" id="mp-' + m.id + '">–</span></div>' +
+      '<div class="bar"><div id="mb-' + m.id + '"></div></div>' +
+      '<div class="kv"><span>储存进度 Storage</span><b id="mpp-' + m.id + '">–</b></div>' +
+      '<div class="kv"><span>日产 Rate</span><b>' + fmtVein(effRate, 2) + ' VEIN/天</b></div>' +
+      '<div class="kv"><span>连续领取 Streak</span><b>' + streakTxt + '</b></div>' +
+      '<div class="kv"><span>上次结算 Last Settled</span><b style="font-family:inherit; color:var(--text); font-weight:600;">' + settled + '</b></div>' +
+      '<div class="miner-status ok" id="ms-' + m.id + '">正常产出中 Producing</div>' +
+      '<div class="row" style="margin-top:12px;"><button class="ghost small" data-claim="' + m.id + '">💎 领取 Claim</button></div>' +
+      '</div>';
+  }).join('');
+  box.querySelectorAll('[data-claim]').forEach(btn => {
+    btn.addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
+  });
+}
+
+function updateClaimAll(countWithPending) {
+  document.getElementById('claimAllBtn').style.display = countWithPending > 1 ? '' : 'none';
+}
+function updateTitleAlert(anyAlert) {
+  const t = anyAlert ? '(可领取！) ' + BASE_TITLE : BASE_TITLE;
+  if (document.title !== t) document.title = t;
+}
+function notifyArmed() { return 'Notification' in window && Notification.permission === 'granted'; }
+
+function tickMiners() {
+  if (!minerState.length) { updateClaimAll(0); updateTitleAlert(false); return; }
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  let withPending = 0, anyAlert = false;
+  for (const m of minerState) {
+    const pendEl = document.getElementById('mp-' + m.id);
+    if (!pendEl) continue; // cards not rendered yet
+    const pend = tokenPendingNow(m, nowSec);
+    const cap = TIER_CAP[m.tier] * E18;
+    const pct = Number((pend * 10000n) / cap) / 100; // 0..100
+    if (pend > 0n) withPending++;
+    pendEl.textContent = fmtVein(pend, 4);
+    document.getElementById('mb-' + m.id).style.width = Math.min(100, pct) + '%';
+    document.getElementById('mpp-' + m.id).textContent = pct.toFixed(1) + '% / ' + TIER_CAP[m.tier].toString() + ' VEIN';
+    const card = document.getElementById('mc-' + m.id);
+    const st = document.getElementById('ms-' + m.id);
+    if (pct >= 100) {
+      card.classList.add('alert');
+      st.className = 'miner-status full';
+      st.textContent = '⛔ 已存满，超出部分不再产出 Storage full — claim now';
+    } else if (pct >= 90) {
+      card.classList.add('alert');
+      st.className = 'miner-status warn';
+      st.textContent = '⚠️ 快存满了，建议领取 Almost full — claim soon';
+    } else {
+      card.classList.remove('alert');
+      st.className = 'miner-status ok';
+      st.textContent = '正常产出中 Producing';
+    }
+    // Browser notification: once per >=90% crossing; re-arms when storage drops below 90%.
+    if (pct >= 90) {
+      anyAlert = true;
+      if (!notified[m.id] && notifyArmed()) {
+        notified[m.id] = true;
+        try {
+          new Notification('龙脉矿场 DragonVein', { body: '矿机 #' + m.id + '（' + TIER_ZH[m.tier] + '）已存到 ' + pct.toFixed(0) + '%，快存满了，建议尽快领取。' });
+        } catch (e) { /* notifications unavailable in this context */ }
+      }
+    } else {
+      notified[m.id] = false;
+    }
+  }
+  updateClaimAll(withPending);
+  updateTitleAlert(anyAlert);
+}
+
+// Claim All: the contract's claim() settles every miner in ONE wallet transaction.
+document.getElementById('claimAllBtn').addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
+
+const notifyBtn = document.getElementById('notifyBtn');
+function refreshNotifyBtn() {
+  if (!('Notification' in window)) { notifyBtn.textContent = '🔕 本浏览器不支持通知'; notifyBtn.disabled = true; return; }
+  if (Notification.permission === 'granted') { notifyBtn.textContent = '🔔 领取提醒已开启 ✓ Reminders On'; notifyBtn.disabled = true; }
+  else if (Notification.permission === 'denied') { notifyBtn.textContent = '🔕 通知已被浏览器拒绝'; notifyBtn.disabled = true; }
+}
+notifyBtn.addEventListener('click', async () => {
+  if (!('Notification' in window)) { mineMsg('本浏览器不支持通知提醒。Notifications are not supported in this browser.', false); return; }
+  try {
+    const p = await Notification.requestPermission();
+    if (p === 'granted') { mineMsg('✅ 领取提醒已开启：矿机存量达到 90% 时会弹出浏览器通知（仅本页面打开期间有效）。', true); tickMiners(); }
+    else mineMsg('通知未授权：仍可留意本页的标题提示与矿机卡片高亮。', false);
+  } catch (e) { mineMsg('通知授权失败：' + (e.message || e), false); }
+  refreshNotifyBtn();
+});
+refreshNotifyBtn();
 
 async function ensureWallet() {
   if (!window.ethereum) { mineMsg('未检测到钱包插件：请用 MetaMask / 币安 Web3 钱包 / OKX 钱包打开本页。No injected wallet found.', false); return false; }
@@ -476,7 +679,11 @@ async function sendTx(data, btn) {
 document.getElementById('mintFreeBtn').addEventListener('click', (e) => sendTx(SEL.mintFree, e.currentTarget));
 document.getElementById('claimBtn').addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
 if (window.ethereum && window.ethereum.on) {
-  window.ethereum.on('accountsChanged', (accs) => { account = accs[0] || null; if (account) { document.getElementById('walletAddr').textContent = account; loadMine(); } });
+  window.ethereum.on('accountsChanged', (accs) => {
+    account = accs[0] || null;
+    if (account) { document.getElementById('walletAddr').textContent = account; loadMine(); }
+    else { if (watchTimer) clearInterval(watchTimer); if (tickTimer) clearInterval(tickTimer); minerState = []; updateTitleAlert(false); }
+  });
 }
 
 loadStats();
