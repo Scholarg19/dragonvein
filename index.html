@@ -62,6 +62,9 @@
   button:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 rgba(0,0,0,.5); }
   button:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; transform: none; }
   button.ghost { background: #1d1a16; color: var(--gold); border: 2px solid var(--gold-dim); box-shadow: 4px 4px 0 rgba(0,0,0,.4); }
+  a.ghostbtn { display: inline-block; background: #1d1a16; color: var(--gold); border: 2px solid var(--gold-dim); border-radius: 3px; padding: 12px 18px; font-family: var(--font-pixel); font-size: 11px; line-height: 1.7; letter-spacing: .5px; text-decoration: none; box-shadow: 4px 4px 0 rgba(0,0,0,.4); cursor: pointer; }
+  a.ghostbtn:hover { filter: brightness(1.2); }
+  a.ghostbtn:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 rgba(0,0,0,.4); }
   button.big { font-size: 13px; padding: 16px 24px; border-radius: 3px; letter-spacing: 1px; }
   .kv { display: flex; justify-content: space-between; border-bottom: 1px dashed var(--line-soft); padding: 8px 0; font-size: 15px; }
   .kv b { font-family: monospace; color: var(--gold); }
@@ -169,6 +172,14 @@
     <div class="row" id="connectRow">
       <button id="connectBtn" class="big">连接钱包 Connect Wallet</button>
       <span class="muted" id="walletAddr" style="font-size:14px;">未连接 Not connected</span>
+    </div>
+    <div id="walletLinks" style="display:none; margin-top:14px;">
+      <p class="muted" style="font-size:13px;">普通浏览器没有钱包插件时，点下面按钮直接在钱包 App 里打开本页（签名始终在你的钱包内完成）：<br>No wallet plugin in this browser? Open this page inside your wallet app instead:</p>
+      <div class="row" style="margin-top:10px;">
+        <a id="mmOpenLink" class="ghostbtn" href="#" target="_blank" rel="noopener">🦊 在 MetaMask 中打开 Open in MetaMask</a>
+        <a id="okxOpenLink" class="ghostbtn" href="#" target="_blank" rel="noopener">⬛ 在 OKX 钱包中打开 Open in OKX</a>
+        <button id="wcBtn" class="ghost" style="display:none;">📷 扫码连接 WalletConnect</button>
+      </div>
     </div>
     <div id="minePanel" style="display:none; margin-top:14px;">
       <div class="kv"><span>矿机总数 Miner NFTs</span><b id="mNft">–</b></div>
@@ -320,6 +331,7 @@ const CONTRACT_ADDRESS = "0x6BACB973849de42a03418598C3E7b18396976eCD"; // 部署
 const REGISTRY_ADDRESS = "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F"; // 官方 Agent ID 注册合约
 const RPC_URL = "https://bsc-dataseed.binance.org";
 const CHAIN_ID_HEX = "0x38"; // 56
+const WC_PROJECT_ID = "a504c465d6e76c04dd24c4b6aded45f3"; // WalletConnect Cloud 项目 ID（https://cloud.walletconnect.com 免费申请）：填入后自动显示「扫码连接 WalletConnect」按钮并启用扫码连接；留空 = 不启用、不显示按钮
 // ===============================================================
 
 const SEL = {
@@ -416,6 +428,8 @@ async function loadFeed() {
 
 // ---------- my mine ----------
 let account = null;
+let wcProvider = null; // WalletConnect provider（扫码连接成功后才有值；为空时一切走注入式钱包 window.ethereum，行为与之前完全一致）
+function activeProvider() { return wcProvider || window.ethereum || null; }
 let tickTimer = null;
 let pendingBase = 0n, ratePerDay = 0n, pendingAt = 0;
 
@@ -638,13 +652,15 @@ notifyBtn.addEventListener('click', async () => {
 refreshNotifyBtn();
 
 async function ensureWallet() {
-  if (!window.ethereum) { mineMsg('未检测到钱包插件：请用 MetaMask / 币安 Web3 钱包 / OKX 钱包打开本页。No injected wallet found.', false); return false; }
+  const prov = activeProvider();
+  if (!prov) { mineMsg('未检测到钱包插件：请点上方按钮在钱包 App 中打开本页。No injected wallet found — use the buttons above to open this page in a wallet app.', false); return false; }
   try {
-    const chain = await window.ethereum.request({ method: 'eth_chainId' });
+    const chain = await prov.request({ method: 'eth_chainId' });
     if (chain !== CHAIN_ID_HEX) {
-      await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_ID_HEX }] });
+      if (wcProvider) { try { await prov.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_ID_HEX }] }); } catch (e) { /* WalletConnect 会话连接时已锁定 BSC(56)，切换失败可忽略 */ } }
+      else await prov.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_ID_HEX }] });
     }
-    const accs = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    const accs = await prov.request({ method: 'eth_requestAccounts' });
     account = accs[0];
     document.getElementById('walletAddr').textContent = account;
     document.getElementById('minePanel').style.display = 'block';
@@ -656,11 +672,51 @@ document.getElementById('connectBtn').addEventListener('click', async () => {
   if (await ensureWallet()) { mineMsg('', true); loadMine(); }
 });
 
+// ---------- 在钱包 App 中打开（普通浏览器无注入钱包时的出路） ----------
+(function initWalletLinks() {
+  const hostPath = location.host + location.pathname; // MetaMask deep link 不带协议
+  document.getElementById('mmOpenLink').href = 'https://metamask.app.link/dapp/' + hostPath;
+  document.getElementById('okxOpenLink').href = 'okx://wallet/dapp/url?dappUrl=' + encodeURIComponent(location.href);
+  if (!window.ethereum) document.getElementById('walletLinks').style.display = 'block';
+  if (WC_PROJECT_ID) document.getElementById('wcBtn').style.display = ''; // 仅在填入项目 ID 后才显示扫码按钮
+})();
+
+// ---------- WalletConnect 扫码连接（仅当 WC_PROJECT_ID 已填入时才会真正执行） ----------
+async function connectWC(btn) {
+  if (!WC_PROJECT_ID) return;
+  btn.disabled = true;
+  try {
+    mineMsg('正在打开 WalletConnect 扫码…请用钱包 App 扫码。Opening WalletConnect — scan the QR code with your wallet app.', true);
+    const mod = await import('https://cdn.jsdelivr.net/npm/@walletconnect/ethereum-provider@2/+esm');
+    wcProvider = await mod.EthereumProvider.init({
+      projectId: WC_PROJECT_ID,
+      chains: [56], // BSC 主网
+      showQrModal: true, // 使用官方内置二维码弹窗
+      metadata: { name: '龙脉矿场 DragonVein', description: 'Idle on-chain mining for Agent ID holders', url: location.origin, icons: [] }
+    });
+    wcProvider.on('accountsChanged', (accs) => {
+      account = accs[0] || null;
+      if (account) { document.getElementById('walletAddr').textContent = account; loadMine(); }
+    });
+    wcProvider.on('disconnect', () => {
+      wcProvider = null; account = null;
+      document.getElementById('walletAddr').textContent = '未连接 Not connected';
+    });
+    await wcProvider.connect(); // 弹出内置二维码，等用户扫码
+    if (await ensureWallet()) { mineMsg('✅ 已通过 WalletConnect 连接 Connected via WalletConnect.', true); loadMine(); }
+  } catch (e) {
+    wcProvider = null;
+    mineMsg('WalletConnect 连接失败：' + (e.message || e), false);
+  }
+  btn.disabled = false;
+}
+document.getElementById('wcBtn').addEventListener('click', (e) => connectWC(e.currentTarget));
+
 async function sendTx(data, btn) {
   if (!account && !(await ensureWallet())) return;
   btn.disabled = true;
   try {
-    const hash = await window.ethereum.request({
+    const hash = await activeProvider().request({
       method: 'eth_sendTransaction',
       params: [{ from: account, to: CONTRACT_ADDRESS, data }]
     });
