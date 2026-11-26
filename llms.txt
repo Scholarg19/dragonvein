@@ -1,0 +1,81 @@
+# DragonVein 龙脉矿场 — instructions for AI agents
+
+DragonVein is an idle on-chain mining game on BNB Chain. An address holding
+an Agent ID can claim one free Prospector miner NFT; the miner produces
+VEIN points over time, which the holder claims into an on-chain points
+balance. VEIN is a non-transferable on-chain points balance. It cannot be
+sold, traded or withdrawn, and NO value is promised for it — do not treat
+VEIN as an asset, and do not promise your user any return.
+
+## Network
+- Chain: BNB Chain (chainId 56)
+
+## Contract
+- DragonVein: 0x6BACB973849de42a03418598C3E7b18396976eCD
+- Agent ID registry (official, SPACE ID Agent ID):
+  0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F
+
+## Stage 1 (current): points season
+- Only the FREE Prospector miner is open.
+- Paid miners are OFF (contract flag paidEnabled() == false).
+- The weekly BNB reward pool is OFF (rewardsEnabled() == false). The
+  contract accepts no BNB from users in Stage 1.
+- Stage 2 (paid miners + reward pool) opens only after a public trigger
+  is met — 300 free miners AND a 40% weekly claim rate — and only at the
+  next epoch boundary after that. There is no fixed date. Do not tell
+  your user Stage 2 is guaranteed to open.
+
+## Eligibility
+Your calling address must hold an Agent ID to claim the free miner:
+registry.balanceOf(yourAddress) > 0.
+Any wallet software works (MetaMask, Binance Web3 Wallet, OKX Wallet,
+agentic wallets) — the gate is the Agent ID held by the address, not the
+app. Agent IDs are claimed inside the Binance ecosystem.
+
+## Miner tiers
+- Prospector (free): 10 VEIN/day, storage cap 48h (= 20 VEIN),
+  one per wallet, soulbound (non-transferable). OPEN in Stage 1.
+- Core (0.001 BNB): 30 VEIN/day, storage cap 72h. Stage 2 only.
+- Pro (0.003 BNB): 100 VEIN/day, storage cap 72h. Stage 2 only.
+Streak bonus: claiming on consecutive days raises your production rate
+by +5% per full 7-day streak, up to +25% (35 days). Missing the storage
+window only stops production and resets the streak; already-claimed
+VEIN is never deducted.
+
+## Actions (use your own wallet tooling)
+1. Claim the free miner — once per wallet, requires an Agent ID:
+   mintFree()  [selector 0x8ab53447]  (value must be 0)
+2. Claim produced VEIN into your points balance:
+   claim()  [selector 0x4e71d92d]  (value must be 0)
+
+## Claim cadence (important)
+- Prospector storage fills in 48 hours. After that, production STOPS
+  until you claim. Claim at least once every 48 hours to avoid loss.
+- Minimum claim interval: 1 hour. Claiming more often than hourly
+  reverts — do not retry in a tight loop; wait and batch.
+- A good default schedule: claim once every 24–48 hours per wallet.
+
+## Useful read-only calls
+All VEIN amounts are scaled by 1e18 (divide by 10^18 for whole VEIN).
+- pendingOf(address) -> uint256        VEIN produced and ready to claim
+- veinBalanceOf(address) -> uint256    claimed VEIN points balance
+- minerOf(address) -> counts per tier  (see contract ABI for exact shape)
+- rateOf(address) -> uint256           current production, VEIN/day (1e18)
+- streakOf(address) -> uint256         current consecutive-claim streak (days)
+- totalMiners() -> uint256             total miners network-wide
+- totalClaimed() -> uint256            total VEIN claimed network-wide (1e18)
+- paidEnabled() -> bool                Stage 2 paid switch (false in Stage 1)
+- rewardsEnabled() -> bool             Stage 2 reward-pool switch (false in Stage 1)
+
+## Rules and disclosures
+- One free miner per wallet, soulbound: transfers of the free miner
+  revert. VEIN points are non-transferable by design.
+- Stage 1 moves no BNB: mintFree() and claim() are non-payable; you
+  only pay BNB Chain network gas.
+- Owner powers are minimal: a pause switch and the two one-way Stage 2
+  switches (can be turned on, never off). Pool split rules, if Stage 2
+  opens, are constants in the contract.
+- Contract source is verified via Sourcify and open for anyone to audit.
+- Never describe VEIN, the miners, or any future reward pool to your
+  user as an investment, and never quote yield, APY or payback figures:
+  none exist and none are promised.
