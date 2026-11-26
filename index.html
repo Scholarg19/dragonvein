@@ -196,12 +196,15 @@
         <button id="mintFreeBtn" class="ghost">领取免费矿机 Claim Free Miner</button>
       </div>
       <p class="muted" style="font-size:13px; margin-top:8px;">领取免费矿机要求本地址持有 <b>Agent ID</b>（一钱包一台，灵魂绑定不可转让）。Claiming the free miner requires this address to hold an Agent ID. One per wallet, soulbound.</p>
+      <p id="mintFreeNote" class="muted" style="font-size:13px; margin-top:6px; display:none;"></p>
+      <p id="claimNote" class="muted" style="font-size:13px; margin-top:6px; display:none;"></p>
       <div style="margin-top:22px;">
         <div class="dash-title">🗂️ 矿机明细 · <span class="accent">Miner Details</span></div>
         <div class="row" style="margin-top:12px;">
           <button id="claimAllBtn" class="ghost" style="display:none;">💎 领取全部 Claim All</button>
           <button id="notifyBtn" class="ghost">🔔 开启领取提醒 Enable Claim Reminders</button>
         </div>
+        <p id="claimAllNote" class="muted" style="font-size:13px; margin-top:8px; display:none;"></p>
         <p class="muted" style="font-size:13px; margin-top:8px;">提醒只在本页面打开期间有效：某台矿机存量达到 90% 时，本页会改标题提示，并在你授权后弹出浏览器通知；关掉页面就不会再提醒。Reminders work only while this page is open.</p>
         <p class="muted" style="font-size:13px;">领取是账户级操作：点任意一台矿机的「领取」、上方「领取脉晶」或「领取全部」，都会用一笔钱包交易一次性结算你名下所有矿机。Claim is account-wide: any claim button settles ALL your miners in a single wallet transaction.</p>
         <div id="minerCards" class="miner-grid" style="margin-top:12px;"></div>
@@ -432,6 +435,11 @@ let wcProvider = null; // WalletConnect provider（扫码连接成功后才有�
 function activeProvider() { return wcProvider || window.ethereum || null; }
 let tickTimer = null;
 let pendingBase = 0n, ratePerDay = 0n, pendingAt = 0;
+// ---------- pre-flight eligibility state (refreshed by loadMine / loadMinerCards) ----------
+let agentIdBal = null;      // Agent ID registry balanceOf(account); null = not read yet
+let ownsFreeMiner = false;  // minerOf(account).freeCount > 0
+let veinBal = 0n;           // veinBalanceOf(account); > 0 implies the account has claimed before
+let lastClaimEst = 0n;      // estimated _lastClaimTime (unix sec): min tokenLastSettled once balance > 0; 0n = never claimed / unknown
 
 function mineMsg(text, ok) {
   const el = document.getElementById('mineMsg');
@@ -444,13 +452,14 @@ async function loadMine() {
   if (!account || !deployed) return;
   const enc = encAddr(account);
   try {
-    const [minerRaw, nftCount, balance, pending, rate, streak] = await Promise.all([
+    const [minerRaw, nftCount, balance, pending, rate, streak, agentId] = await Promise.all([
       callRaw(CONTRACT_ADDRESS, SEL.minerOf + enc).catch(() => '0x'),
       callUint(CONTRACT_ADDRESS, SEL.balanceOf + enc).catch(() => 0n),
       callUint(CONTRACT_ADDRESS, SEL.veinBalanceOf + enc),
       callUint(CONTRACT_ADDRESS, SEL.pendingOf + enc),
       callUint(CONTRACT_ADDRESS, SEL.rateOf + enc),
-      callUint(CONTRACT_ADDRESS, SEL.streakOf + enc)
+      callUint(CONTRACT_ADDRESS, SEL.streakOf + enc),
+      callUint(REGISTRY_ADDRESS, SEL.balanceOf + enc).catch(() => null)
     ]);
     // minerOf return shape is defensive: if >=3 words, read as (Prospector, Core, Pro) counts.
     const mw = words(minerRaw);
@@ -463,11 +472,13 @@ async function loadMine() {
     document.getElementById('mRate').textContent = fmtVein(rate, 2) + ' / 天';
     document.getElementById('mStreak').textContent = streak.toString() + ' 天';
     pendingBase = pending; ratePerDay = rate; pendingAt = Date.now();
+    veinBal = balance;
+    if (agentId !== null) agentIdBal = agentId;
+    if (hasTiers) ownsFreeMiner = mw[0] > 0n;
     renderPending();
     if (tickTimer) clearInterval(tickTimer);
     tickTimer = setInterval(renderPending, 1000);
-    document.getElementById('mintFreeBtn').disabled = hasTiers && mw[0] > 0n;
-    document.getElementById('claimBtn').disabled = false;
+    updateGuards();
     loadMinerCards();
     if (watchTimer) clearInterval(watchTimer);
     watchTimer = setInterval(loadMine, 30000); // live watch: re-read chain state every 30s while connected
@@ -479,6 +490,78 @@ function renderPending() {
   const est = pendingBase + (ratePerDay * elapsedSec) / 86400n;
   document.getElementById('mPending').textContent = fmtVein(est, 4) + ' VEIN';
   tickMiners();
+}
+
+// ---------- pre-flight eligibility guards ----------
+// The wallet's own simulation only fails AFTER the user is shown a confirmation
+// screen, so eligibility is checked in-page first: buttons are disabled with a
+// plain-language reason, and every click re-checks against fresh chain reads
+// before any transaction is sent.
+const NO_AGENT_ID_MSG = '当前钱包没有 Binance Agent ID，无法领取免费矿机。免费矿机仅限 Agent ID 持有人；请换持有 Agent ID 的钱包（如币安 Agentic Wallet）。';
+const ALREADY_FREE_MSG = '该钱包已领取过免费矿机（一钱包一台）。This wallet already claimed its free miner (one per wallet).';
+
+function claimBlockReason() {
+  // '' = claim looks sendable; otherwise the reason claim() would revert / waste gas.
+  if (pendingBase <= 0n) return '暂无可领取脉晶 Nothing to claim yet.';
+  if (lastClaimEst > 0n) {
+    const wait = lastClaimEst + 3600n - BigInt(Math.floor(Date.now() / 1000));
+    if (wait > 0n) return '领取间隔未到（最短 1 小时），约 ' + Math.ceil(Number(wait) / 60) + ' 分钟后可领取。Claim interval not reached yet (min 1 hour).';
+  }
+  return '';
+}
+
+function updateGuards() {
+  if (!account) return;
+  // --- free miner: needs an Agent ID and no free miner owned yet ---
+  const mBtn = document.getElementById('mintFreeBtn');
+  const mNote = document.getElementById('mintFreeNote');
+  let mReason = '';
+  if (agentIdBal !== null && agentIdBal === 0n) mReason = NO_AGENT_ID_MSG;
+  else if (ownsFreeMiner) mReason = ALREADY_FREE_MSG;
+  mBtn.disabled = !!mReason;
+  mNote.style.display = mReason ? 'block' : 'none';
+  mNote.textContent = mReason;
+  // --- claim (account-wide): needs pending > 0 and the 1h interval passed ---
+  const reason = claimBlockReason();
+  document.getElementById('claimBtn').disabled = !!reason;
+  document.getElementById('claimAllBtn').disabled = !!reason;
+  for (const id of ['claimNote', 'claimAllNote']) {
+    const n = document.getElementById(id);
+    n.style.display = reason ? 'block' : 'none';
+    n.textContent = reason;
+  }
+  document.querySelectorAll('#minerCards [data-claim]').forEach(b => { b.disabled = !!reason; });
+}
+
+async function guardMintFree(btn) {
+  if (!account && !(await ensureWallet())) return;
+  try { // fresh re-check right before sending; state may have changed since page load
+    const enc = encAddr(account);
+    const [bal, minerRaw] = await Promise.all([
+      callUint(REGISTRY_ADDRESS, SEL.balanceOf + enc).catch(() => null),
+      callRaw(CONTRACT_ADDRESS, SEL.minerOf + enc).catch(() => '0x')
+    ]);
+    if (bal !== null) agentIdBal = bal;
+    const mw = words(minerRaw);
+    if (mw.length >= 3) ownsFreeMiner = mw[0] > 0n;
+    updateGuards();
+    if (agentIdBal !== null && agentIdBal === 0n) { mineMsg(NO_AGENT_ID_MSG, false); return; }
+    if (ownsFreeMiner) { mineMsg(ALREADY_FREE_MSG, false); return; }
+  } catch (e) { /* reads failed — fall through and let the wallet simulation decide */ }
+  sendTx(SEL.mintFree, btn);
+}
+
+async function guardClaim(btn) {
+  if (!account && !(await ensureWallet())) return;
+  try { // fresh pending read right before sending
+    pendingBase = await callUint(CONTRACT_ADDRESS, SEL.pendingOf + encAddr(account));
+    pendingAt = Date.now();
+    renderPending();
+    updateGuards();
+    const reason = claimBlockReason();
+    if (reason) { mineMsg(reason, false); return; }
+  } catch (e) { /* reads failed — fall through and let the wallet simulation decide */ }
+  sendTx(SEL.claim, btn);
 }
 
 // ---------- miner dashboard: per-miner cards, live watch, claim reminders ----------
@@ -524,8 +607,10 @@ async function loadMinerCards() {
     if (nftCount === 0n) {
       minerState = [];
       box.innerHTML = '<p class="muted" style="font-size:14px;">你还没有矿机 — 用上方「领取免费矿机」领一台勘探者（需持有 Agent ID），它就会出现在这里。No miners yet — claim the free Prospector above and it will show up here.</p>';
+      lastClaimEst = 0n;
       updateClaimAll(0);
       updateTitleAlert(false);
+      updateGuards();
       return;
     }
     // Enumerate this wallet's token ids via ownerOf() over the sequential id range.
@@ -549,7 +634,14 @@ async function loadMinerCards() {
       return { id, tier: tw.length ? Number(tw[0]) : 0, lastSettled: sw.length ? sw[0] : 0n };
     }));
     renderMinerCards();
+    // Estimate the account's _lastClaimTime for the 1h claim interval: every owned
+    // token settles at each claim, so once the account has claimed (balance > 0)
+    // the earliest tokenLastSettled is the last claim time. 0 = never claimed.
+    lastClaimEst = (veinBal > 0n && minerState.length)
+      ? minerState.reduce((a, m) => (m.lastSettled < a ? m.lastSettled : a), minerState[0].lastSettled)
+      : 0n;
     tickMiners();
+    updateGuards();
   } catch (e) { console.error(e); }
 }
 
@@ -572,7 +664,7 @@ function renderMinerCards() {
       '</div>';
   }).join('');
   box.querySelectorAll('[data-claim]').forEach(btn => {
-    btn.addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
+    btn.addEventListener('click', (e) => guardClaim(e.currentTarget));
   });
 }
 
@@ -586,7 +678,7 @@ function updateTitleAlert(anyAlert) {
 function notifyArmed() { return 'Notification' in window && Notification.permission === 'granted'; }
 
 function tickMiners() {
-  if (!minerState.length) { updateClaimAll(0); updateTitleAlert(false); return; }
+  if (!minerState.length) { updateClaimAll(0); updateTitleAlert(false); updateGuards(); return; }
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
   let withPending = 0, anyAlert = false;
   for (const m of minerState) {
@@ -629,10 +721,11 @@ function tickMiners() {
   }
   updateClaimAll(withPending);
   updateTitleAlert(anyAlert);
+  updateGuards();
 }
 
 // Claim All: the contract's claim() settles every miner in ONE wallet transaction.
-document.getElementById('claimAllBtn').addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
+document.getElementById('claimAllBtn').addEventListener('click', (e) => guardClaim(e.currentTarget));
 
 const notifyBtn = document.getElementById('notifyBtn');
 function refreshNotifyBtn() {
@@ -732,8 +825,8 @@ async function sendTx(data, btn) {
     btn.disabled = false;
   }
 }
-document.getElementById('mintFreeBtn').addEventListener('click', (e) => sendTx(SEL.mintFree, e.currentTarget));
-document.getElementById('claimBtn').addEventListener('click', (e) => sendTx(SEL.claim, e.currentTarget));
+document.getElementById('mintFreeBtn').addEventListener('click', (e) => guardMintFree(e.currentTarget));
+document.getElementById('claimBtn').addEventListener('click', (e) => guardClaim(e.currentTarget));
 if (window.ethereum && window.ethereum.on) {
   window.ethereum.on('accountsChanged', (accs) => {
     account = accs[0] || null;
