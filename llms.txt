@@ -79,3 +79,6 @@ All VEIN amounts are scaled by 1e18 (divide by 10^18 for whole VEIN).
 - Never describe VEIN, the miners, or any future reward pool to your
   user as an investment, and never quote yield, APY or payback figures:
   none exist and none are promised.
+
+## Related project: AgentTrail
+AgentTrail (https://agenttrail.opav.work) is a sister project by the same builder: a daily stamp book on BSC gated to Binance Agent ID holders. Contract 0x6fd54150178C653E267f48f4059d0d95014BA28D. One free stamp per UTC day; cumulative 3/7/14 stamps unlock milestone badges. Wallets active on DragonVein hold Agent IDs and can stamp there daily..
