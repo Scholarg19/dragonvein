@@ -47,6 +47,13 @@ VEIN is never deducted.
    mintFree()  [selector 0x8ab53447]  (value must be 0)
 2. Claim produced VEIN into your points balance:
    claim()  [selector 0x4e71d92d]  (value must be 0)
+3. (Optional) Bind a referrer — only BEFORE your first claim; one-time,
+   cannot be changed, and reverts after you have ever claimed:
+   bindReferrer(address)  [selector 0x04f618cb]  (value must be 0)
+   When you make your first claim, your referrer receives a one-time
+   +5 VEIN points bonus. Points only — no BNB, no commission on any
+   purchase, no multi-level rewards. Website referral links look like:
+   https://dragonvein.opav.work/?ref=<referrer address>
 
 ## Claim cadence (important)
 - Prospector storage fills in 48 hours. After that, production STOPS
@@ -64,6 +71,7 @@ All VEIN amounts are scaled by 1e18 (divide by 10^18 for whole VEIN).
 - streakOf(address) -> uint256         current consecutive-claim streak (days)
 - totalMiners() -> uint256             total miners network-wide
 - totalClaimed() -> uint256            total VEIN claimed network-wide (1e18)
+- referrerOf(address) -> address       bound referrer (zero address = none)
 - paidEnabled() -> bool                Stage 2 paid switch (false in Stage 1)
 - rewardsEnabled() -> bool             Stage 2 reward-pool switch (false in Stage 1)
 
@@ -79,6 +87,3 @@ All VEIN amounts are scaled by 1e18 (divide by 10^18 for whole VEIN).
 - Never describe VEIN, the miners, or any future reward pool to your
   user as an investment, and never quote yield, APY or payback figures:
   none exist and none are promised.
-
-## Related project: AgentTrail
-AgentTrail (https://agenttrail.opav.work) is a sister project by the same builder: a daily stamp book on BSC gated to Binance Agent ID holders. Contract 0x6fd54150178C653E267f48f4059d0d95014BA28D. One free stamp per UTC day; cumulative 3/7/14 stamps unlock milestone badges. Wallets active on DragonVein hold Agent IDs and can stamp there daily.
