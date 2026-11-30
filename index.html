@@ -199,6 +199,22 @@
       <p id="mintFreeNote" class="muted" style="font-size:13px; margin-top:6px; display:none;"></p>
       <p id="claimNote" class="muted" style="font-size:13px; margin-top:6px; display:none;"></p>
       <div style="margin-top:22px;">
+        <div class="dash-title">🔗 推荐 · <span class="accent">Referral</span></div>
+        <p class="muted" style="font-size:13px; margin-top:8px;">把你的推荐链接发给朋友：对方在<b>第一次领取 VEIN 之前</b>绑定你为推荐人，对方首次领取时，你一次性得 <b>+5 VEIN</b> 积分。只有积分、不返 BNB、无多层关系；绑定后不可更改。Share your referral link: if a friend binds you as referrer <b>before their first claim</b>, you earn a one-time <b>+5 VEIN</b> points bonus when they claim. Points only — no BNB, no multi-level.</p>
+        <div class="row" style="margin-top:10px;">
+          <input id="refLink" readonly value="" style="flex:1; min-width:220px; background:#171310; border:1px solid #3a2f1d; color:#e8e2d4; padding:9px 10px; font-family:inherit; font-size:13px;">
+          <button id="copyRefBtn" class="ghost">复制链接 Copy Link</button>
+        </div>
+        <div id="refBindBox" style="display:none; margin-top:12px;">
+          <p style="font-size:13px;">你是通过推荐链接打开本页的，推荐人：<b id="refFromAddr" style="word-break:break-all;"></b></p>
+          <div class="row" style="margin-top:8px;">
+            <button id="bindRefBtn" class="ghost">绑定推荐人 Bind Referrer</button>
+          </div>
+          <p class="muted" style="font-size:13px; margin-top:6px;">绑定必须在你的第一次领取之前完成（需签一笔 0 值钱包交易，只付 gas），绑定后不可更改。Binding must happen before your first claim (a zero-value wallet transaction, gas only) and cannot be changed afterwards.</p>
+        </div>
+        <p id="refBoundNote" class="muted" style="font-size:13px; margin-top:8px; display:none;"></p>
+      </div>
+      <div style="margin-top:22px;">
         <div class="dash-title">🗂️ 矿机明细 · <span class="accent">Miner Details</span></div>
         <div class="row" style="margin-top:12px;">
           <button id="claimAllBtn" class="ghost" style="display:none;">💎 领取全部 Claim All</button>
@@ -366,7 +382,8 @@ const SEL = {
   totalClaimed: "0xd54ad2a1", paidEnabled: "0x3c20ce7a", rewardsEnabled: "0x1dafe16b",
   balanceOf: "0x70a08231",
   ownerOf: "0x6352211e", tokenTier: "0x649e705f", tokenLastSettled: "0xc104818d",
-  bonusPctOf: "0xf31ca05a"
+  bonusPctOf: "0xf31ca05a",
+  referrerOf: "0xd21cacdf", bindReferrer: "0x04f618cb"
 };
 const CLAIM_TOPIC = "0x34fcbac0073d7c3d388e51312faf357774904998eeb8fca628b9e6f65ee1cbf7";
 const deployed = !CONTRACT_ADDRESS.includes("__");
@@ -462,6 +479,19 @@ let agentIdBal = null;      // Agent ID registry balanceOf(account); null = not 
 let ownsFreeMiner = false;  // minerOf(account).freeCount > 0
 let veinBal = 0n;           // veinBalanceOf(account); > 0 implies the account has claimed before
 let lastClaimEst = 0n;      // estimated _lastClaimTime (unix sec): min tokenLastSettled once balance > 0; 0n = never claimed / unknown
+// ---------- referral state ----------
+// ?ref=<address> on the URL = the visitor arrived via someone's referral link.
+// On-chain rules (DragonVein.sol): bindReferrer() is one-time, cannot be
+// changed, and reverts once the account has ever claimed — so the bind card
+// only shows while veinBal == 0 (VEIN never leaves an account in v1, so a
+// positive balance proves the first claim already happened).
+const REF_PARAM = (() => {
+  try {
+    const r = new URLSearchParams(location.search).get('ref');
+    return (r && /^0x[0-9a-fA-F]{40}$/.test(r) && !/^0x0{40}$/.test(r)) ? r : null;
+  } catch (e) { return null; }
+})();
+let myReferrer = null;      // referrerOf(account) once read; null = none bound
 
 function mineMsg(text, ok) {
   const el = document.getElementById('mineMsg');
@@ -474,15 +504,18 @@ async function loadMine() {
   if (!account || !deployed) return;
   const enc = encAddr(account);
   try {
-    const [minerRaw, nftCount, balance, pending, rate, streak, agentId] = await Promise.all([
+    const [minerRaw, nftCount, balance, pending, rate, streak, agentId, refRaw] = await Promise.all([
       callRaw(CONTRACT_ADDRESS, SEL.minerOf + enc).catch(() => '0x'),
       callUint(CONTRACT_ADDRESS, SEL.balanceOf + enc).catch(() => 0n),
       callUint(CONTRACT_ADDRESS, SEL.veinBalanceOf + enc),
       callUint(CONTRACT_ADDRESS, SEL.pendingOf + enc),
       callUint(CONTRACT_ADDRESS, SEL.rateOf + enc),
       callUint(CONTRACT_ADDRESS, SEL.streakOf + enc),
-      callUint(REGISTRY_ADDRESS, SEL.balanceOf + enc).catch(() => null)
+      callUint(REGISTRY_ADDRESS, SEL.balanceOf + enc).catch(() => null),
+      callRaw(CONTRACT_ADDRESS, SEL.referrerOf + enc).catch(() => '0x')
     ]);
+    const refAddr = '0x' + (refRaw || '').slice(-40);
+    myReferrer = /^0x0{40}$/.test(refAddr) ? null : refAddr;
     // minerOf return shape is defensive: if >=3 words, read as (Prospector, Core, Pro) counts.
     const mw = words(minerRaw);
     const hasTiers = mw.length >= 3;
@@ -498,6 +531,7 @@ async function loadMine() {
     if (agentId !== null) agentIdBal = agentId;
     if (hasTiers) ownsFreeMiner = mw[0] > 0n;
     renderPending();
+    renderReferral();
     if (tickTimer) clearInterval(tickTimer);
     tickTimer = setInterval(renderPending, 1000);
     updateGuards();
@@ -584,6 +618,46 @@ async function guardClaim(btn) {
     if (reason) { mineMsg(reason, false); return; }
   } catch (e) { /* reads failed — fall through and let the wallet simulation decide */ }
   sendTx(SEL.claim, btn);
+}
+
+// ---------- referral: my link, bind card, bound state ----------
+function renderReferral() {
+  if (!account) return;
+  document.getElementById('refLink').value = location.origin + location.pathname + '?ref=' + account;
+  const boundNote = document.getElementById('refBoundNote');
+  const bindBox = document.getElementById('refBindBox');
+  bindBox.style.display = 'none';
+  boundNote.style.display = 'none';
+  if (myReferrer) {
+    boundNote.style.display = 'block';
+    boundNote.textContent = '你的推荐人 Your referrer: ' + myReferrer + '（已绑定，不可更改 · bound, cannot be changed）';
+    return;
+  }
+  if (!REF_PARAM || REF_PARAM.toLowerCase() === account.toLowerCase()) return;
+  if (veinBal > 0n) { // first claim already done — bindReferrer() would revert on-chain
+    boundNote.style.display = 'block';
+    boundNote.textContent = '你已完成首次领取，推荐绑定窗口已关闭（绑定必须在首次领取之前）。You already made your first claim, so the referral binding window is closed.';
+    return;
+  }
+  document.getElementById('refFromAddr').textContent = REF_PARAM;
+  bindBox.style.display = 'block';
+}
+
+async function guardBindRef(btn) {
+  if (!account && !(await ensureWallet())) return;
+  if (!REF_PARAM) return;
+  try { // fresh re-check right before sending; binding is one-time and pre-first-claim only
+    const enc = encAddr(account);
+    const [refRaw, bal] = await Promise.all([
+      callRaw(CONTRACT_ADDRESS, SEL.referrerOf + enc).catch(() => '0x'),
+      callUint(CONTRACT_ADDRESS, SEL.veinBalanceOf + enc).catch(() => veinBal)
+    ]);
+    const cur = '0x' + (refRaw || '').slice(-40);
+    if (!/^0x0{40}$/.test(cur)) { myReferrer = cur; renderReferral(); mineMsg('已绑定推荐人 Referrer already bound: ' + cur, true); return; }
+    veinBal = bal;
+    if (veinBal > 0n) { renderReferral(); mineMsg('你已完成首次领取，无法再绑定推荐人。Already claimed — referral binding is closed.', false); return; }
+  } catch (e) { /* reads failed — fall through and let the wallet simulation decide */ }
+  sendTx(SEL.bindReferrer + encAddr(REF_PARAM), btn);
 }
 
 // ---------- miner dashboard: per-miner cards, live watch, claim reminders ----------
@@ -849,6 +923,13 @@ async function sendTx(data, btn) {
 }
 document.getElementById('mintFreeBtn').addEventListener('click', (e) => guardMintFree(e.currentTarget));
 document.getElementById('claimBtn').addEventListener('click', (e) => guardClaim(e.currentTarget));
+document.getElementById('bindRefBtn').addEventListener('click', (e) => guardBindRef(e.currentTarget));
+document.getElementById('copyRefBtn').addEventListener('click', async () => {
+  const el = document.getElementById('refLink');
+  el.select();
+  try { await navigator.clipboard.writeText(el.value); mineMsg('✅ 推荐链接已复制 Referral link copied.', true); }
+  catch (e) { mineMsg('推荐链接已选中，直接复制即可。Link selected — copy it now.', true); }
+});
 if (window.ethereum && window.ethereum.on) {
   window.ethereum.on('accountsChanged', (accs) => {
     account = accs[0] || null;
